@@ -259,6 +259,31 @@ module ES
       raise ES::Exception::NotImplemented.new("#{self.class.name} does not support reading the store as a log")
     end
 
+    # The distinct types (`event_handle`) of the events after `after` up to
+    # `upto`, read as a log, or nil if more than `limit` events lie in between.
+    # Subscriptions ask it which handlers the events appended since they last
+    # looked concern, so they wake only those.
+    #
+    # Nil means "too many to look at", never "none": a caller has to assume
+    # every type is among them.
+    #
+    # ```
+    # head = event_store.log_head
+    # if handles = event_store.handles_between(seen, head)
+    #   wake(handles)
+    # else
+    #   wake_all
+    # end
+    # ```
+    #
+    # Only a range up to `log_head` is final; past it, events may still appear.
+    #
+    # Not abstract, so event store adapters written before it existed still
+    # compile; they raise when asked, and subscriptions wake every handler.
+    def handles_between(after : LogPosition, upto : LogPosition, limit : Int32 = 10_000) : Set(String)?
+      raise ES::Exception::NotImplemented.new("#{self.class.name} does not support listing the types appended between two log positions")
+    end
+
     # Runs the block in one transaction and yields an event store bound to it:
     # every append made through that store commits when the block returns, or
     # none does if it raises, and its reads see its own appends. Returns the

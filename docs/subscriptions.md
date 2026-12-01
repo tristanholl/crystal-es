@@ -123,9 +123,28 @@ subscriptions.reset(OnOrderPlaced, to: :now) # or :beginning to run a reactor ov
 
 `status` reads the shared state, so any instance, or a one-off console, can report on all of them. A pause or reset made on one instance reaches the instance holding the subscription within `rebalance_interval` (5 seconds).
 
-Options of `ES::Subscriptions.new`: `poll_interval` (1 second: how often to look for new events when not woken), `rebalance_interval` (5 seconds), `max_attempts` (10), `retry_base_delay` (1 second), `retry_max_delay` (5 minutes) and `kinds` (both; see [separate instances](#reactors-and-projections-in-separate-instances)).
+Options of `ES::Subscriptions.new`: `poll_interval` (1 second: how often to look for new events when not woken), `rebalance_interval` (5 seconds), `max_attempts` (10), `retry_base_delay` (1 second), `retry_max_delay` (5 minutes), `kinds` (both; see [separate instances](#reactors-and-projections-in-separate-instances)) and `max_concurrency` (unlimited; see [below](#how-many-process-at-once)).
 
 `listen_url` makes an instance wake up the moment events are appended (Postgres LISTEN/NOTIFY, needs `require "pg"`). It names the database the events are in, even when the subscription state is elsewhere (see [the projections' state next to their database](#projections-state-next-to-their-database)). Without it, new events are picked up at the next poll. Listening has a cost for every writer of the store: it installs a trigger that sends a notification from each append transaction, and Postgres commits transactions that sent a notification one at a time. Use it where latency matters more than append throughput. Once no instance listens any more, drop the trigger with `DROP TRIGGER notify_subscriptions ON eventstore.events`.
+
+### How many process at once
+
+Every subscription an instance holds runs in its own fiber. A subscription woken for new events reads them, then applies them while holding a database connection: a reactor holds one of the event store's for its transaction, a projection one of its database's. Usually they take turns quickly. But when many have a lot to process at once, at startup, after a `rebuild`, or on an event that many handlers handle, more of them can want a connection than the pool holds. Those over the limit wait for one, and after the pool's `checkout_timeout` (5 seconds) they fail with `DB::PoolTimeout`, log an error and retry.
+
+`max_concurrency` caps how many subscriptions of an instance process at the same time. The others wait for their turn, in order:
+
+```crystal
+# A pool of 12 connections (max_pool_size=12 in the URL): one is the
+# subscription store's lock session, the rest leaves room for the application
+subscriptions = ES::Subscriptions.new(listen_url: url, max_concurrency: 8)
+```
+
+- **Size it below the pool**, minus the connection the subscription store keeps for its locks and whatever else the application runs on that pool. A handler that opens connections of its own, e.g. a projection hydrating an aggregate, needs those on top.
+- **Each `ES::Subscriptions` has its own limit.** Two of them in one process, one for reactors and one for projections, share the pool but not the limit: their limits add up.
+- **A handler that `await`s another subscription gives its turn up while it waits**, so the subscription it waits for can run, even with `max_concurrency: 1`. It keeps its connection, though: a reactor is still in its transaction. Afterwards it finishes its page even if every turn is taken meanwhile, rather than wait for one while its transaction may hold locks the others wait on. So connections in use can exceed `max_concurrency` by the number of handlers awaiting.
+- **`stop` doesn't wait for the queue.** Subscriptions waiting for their turn stop at once; those processing finish the event or batch at hand.
+
+An instance lets go of subscriptions all at once: on `stop`, and when a rebalance gives some up to another instance. A handler that `await`s a subscription let go together with its own then waits for nothing, and may time out. Its event is rolled back and processed again by the next instance holding the subscription, but the timeout counts as a failed attempt.
 
 ## Specs and scripts
 
@@ -152,7 +171,7 @@ With the in-memory event store, specs need no database: every `ES::Subscriptions
 - **Reading the store as a log.** `EventStore#read_log` returns events in the order of the transactions that appended them, and only up to `log_head`: the newest position before the oldest transaction still running (`pg_snapshot_xmin`). Event positions alone are taken at insert, not at commit, so a reader resuming after the last position it saw could skip an event that committed late. Reading up to the head never does. This is what `setup` adds the `transaction_id xid8` column and the `events_log_position_idx` index for.
 - **One instance per subscription.** Each instance takes Postgres session advisory locks, one per subscription, on one connection it keeps for that. If an instance dies, its connection goes and its locks with it, and another instance takes over within `rebalance_interval`. Instances record heartbeats in `eventstore.subscription_instances` and each takes `ceil(subscriptions / instances)`, so work spreads as instances come and go. With [separate instances](#reactors-and-projections-in-separate-instances), it is `ceil(subscriptions of a kind / instances processing it)` per kind.
 - **Positions move by compare-and-set.** A position is only moved from the value the instance last saved. An instance that lost its lock, or a subscription reset meanwhile, finds it moved and rolls its work back instead of applying an event twice.
-- **Waking up.** Every instance polls `log_head` every `poll_interval`. With `listen_url`, a statement trigger on the events table also sends `NOTIFY crystal_es_events`, and listening instances wake at once.
+- **Waking up.** Every instance polls `log_head` every `poll_interval`. With `listen_url`, a statement trigger on the events table also sends `NOTIFY crystal_es_events`, and listening instances wake at once. When the head has moved, the instance reads which types of event were appended since it last looked (`EventStore#handles_between`, one query over `events_log_position_idx`) and wakes only the subscriptions that handle one of them. The rest stay asleep instead of each querying the store for nothing. It wakes them all instead on its first look, after more than 10,000 events (an instance that was down, a large import), on an event store adapter that doesn't implement `handles_between`, and if that query fails. Whatever happens, every subscription also looks for itself every `rebalance_interval`. A subscription left asleep moves its saved position past the other events only then, so its `position` in `status` can trail the head while `caught_up?` is true: monitor `caught_up?`, not the gap.
 
 ## Requirements and limits
 

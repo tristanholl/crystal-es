@@ -1,5 +1,29 @@
 # Changelog
 
+## 0.12.5
+
+### Changed
+
+- **Subscriptions wake only the subscriptions an append concerns.** Before, every move of the head woke every subscription an instance held, and each one ran two queries (`log_head` and `read_log`) even when none of the new events was of a type it handles. With 200 subscriptions, one append cost about 400 queries per instance. Now the instance reads once which types were appended since it last looked and wakes only the subscriptions handling one of them.
+  - It wakes them all, as before, on its first look, after more than 10,000 events (e.g. after being down), on an event store adapter that doesn't implement `handles_between`, and if that query fails (logged as a warning).
+  - Every subscription still looks for itself every `rebalance_interval`.
+  - A subscription none of whose types are appended moves its saved position past the other events less often: `Status#position` can trail `Status#head` by up to about `rebalance_interval` plus 5 seconds, where it was about 5 seconds before. `caught_up?` and `await` are unaffected.
+- **Subscriptions an instance lets go are told all at once**, on `stop`, when a rebalance gives some up and when the locks were lost. They finish the event or batch at hand side by side instead of one after another, and none waiting for its turn under `max_concurrency` takes one up to read a page.
+
+### Added
+
+- **`EventStore#handles_between(after, upto, limit)`**: the distinct types of the events appended between two log positions, or nil if more than `limit` events lie in between. Implemented by the Postgres and in-memory adapters. The base class raises `ES::Exception::NotImplemented`, so third-party adapters still compile.
+- **`ES::Subscriptions.new(max_concurrency:)`** caps how many subscriptions of an instance process events at the same time, so that a startup, a `rebuild` or an event many handlers handle can't need more connections than the pool holds and run into `DB::PoolTimeout`. Unlimited by default.
+  - A handler that `await`s another subscription gives its turn up while it waits, so the two can't block each other.
+  - Subscriptions waiting for their turn stop at once on `stop`.
+
+### Upgrading from 0.12.4
+
+- No changes needed.
+- **Custom event store adapters** keep working: until they implement `handles_between`, every subscription wakes on every append, as before. Implement it to get targeted wake-ups, reporting types exactly the way your `read_log` filters them by `handles`. A subclass of the Postgres or in-memory adapter that changes how `read_log` filters types has to override `handles_between` to match, or its subscriptions are only woken every `rebalance_interval`.
+- **Monitoring:** watch `caught_up?` rather than the gap between `position` and `head`, which now grows while none of a subscription's types are appended.
+- To use `max_concurrency`, size it below the connection pool of the databases the subscriptions use. Leave room for the subscription store's lock connection and the rest of the application (see [docs/subscriptions.md](docs/subscriptions.md#how-many-process-at-once)).
+
 ## 0.12.4
 
 ### Added

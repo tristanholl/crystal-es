@@ -191,6 +191,20 @@ module ES
         LogPage.new(events, last || head)
       end
 
+      def handles_between(after : LogPosition, upto : LogPosition, limit : Int32 = 10_000) : Set(String)?
+        raise ES::Exception::InvalidState.new("limit must be at least 1, got #{limit}") if limit < 1
+
+        handles = @mutex.synchronize do
+          @events.compact_map do |event_id, event|
+            position = @positions[event_id]
+            event.header["event_handle"].as_s if position > after.id && position <= upto.id
+          end
+        end
+        return if handles.size > limit
+
+        handles.to_set
+      end
+
       # The partition of an event's aggregate. Stable within one process, which
       # is as long as an in-memory store lives.
       private def partition_of(header : JSON::Any, count : Int32) : Int32
@@ -362,6 +376,10 @@ module ES
 
         def read_log(after : LogPosition, limit : Int32 = 1000, handles : Array(String)? = nil, partition : {Int32, Int32}? = nil) : LogPage
           @store.read_log(after, limit, handles, partition)
+        end
+
+        def handles_between(after : LogPosition, upto : LogPosition, limit : Int32 = 10_000) : Set(String)?
+          @store.handles_between(after, upto, limit)
         end
 
         def subscription_store(listen_url : String? = nil) : ES::SubscriptionStore
