@@ -8,7 +8,7 @@
   - It wakes them all, as before, on its first look, after more than 10,000 events (e.g. after being down), on an event store adapter that doesn't implement `handles_between`, and if that query fails (logged as a warning).
   - Every subscription still looks for itself every `rebalance_interval`.
   - A subscription none of whose types are appended moves its saved position past the other events less often: `Status#position` can trail `Status#head` by up to about `rebalance_interval` plus 5 seconds, where it was about 5 seconds before. `caught_up?` and `await` are unaffected.
-- **`stop` tells every subscription to stop before waiting for any of them**, so they finish the event or batch at hand side by side instead of one after another.
+- **Subscriptions an instance lets go are told all at once**, on `stop`, when a rebalance gives some up and when the locks were lost. They finish the event or batch at hand side by side instead of one after another, and none waiting for its turn under `max_concurrency` takes one up to read a page.
 
 ### Added
 

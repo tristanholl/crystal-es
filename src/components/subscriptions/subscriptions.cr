@@ -282,14 +282,7 @@ module ES
       @mutex.synchronize do
         return if @stopping || !(@started || @caught_up)
         @stopping = true
-        owned = @units.try(&.select(&.owned?)) || [] of Unit
-        # All told first, so they finish what they are at side by side, and
-        # none waiting for a slot takes one up to read a page
-        owned.each do |unit|
-          unit.stopping = true
-          unit.signal
-        end
-        owned.each { |unit| release(unit) }
+        @units.try { |all| release_all(all.select(&.owned?)) }
       end
 
       if @started
@@ -698,7 +691,7 @@ module ES
 
         unless @store.locks_held?
           # The locks went with their session: another instance may hold them
-          units.select(&.owned?).each { |unit| release(unit, unlock: false) }
+          release_all(units.select(&.owned?), unlock: false)
         end
 
         live = live_instances
@@ -732,7 +725,7 @@ module ES
       owned = pool.select(&.owned?)
 
       if owned.size > share
-        owned.last(owned.size - share).each { |unit| release(unit) }
+        release_all(owned.last(owned.size - share))
       else
         pool.reject(&.owned?).shuffle!.each do |unit|
           break if pool.count(&.owned?) >= share
@@ -767,14 +760,25 @@ module ES
       spawn(name: "es.subscription #{unit.name}") { run(unit) }
     end
 
-    # Lets the subscription finish the event or batch at hand, then gives up
-    # its lock
-    private def release(unit : Unit, unlock : Bool = true) : Nil
-      unit.stopping = true
-      unit.signal
-      unit.done.receive
-      unit.owned = false
-      @store.unlock(unit.name) if unlock
+    # Lets the subscriptions finish the event or batch at hand, then gives up
+    # their locks. All are told first, so they finish side by side, and none
+    # waiting for a slot takes one up to read a page.
+    private def release_all(released : Array(Unit), unlock : Bool = true) : Nil
+      released.each do |unit|
+        unit.stopping = true
+        unit.signal
+      end
+      released.each do |unit|
+        unit.done.receive
+        unit.owned = false
+        begin
+          @store.unlock(unit.name) if unlock
+        rescue ex
+          # The others still have to be let go: one left owned would never
+          # run again in this instance, nor be taken over by another
+          Log.error(exception: ex) { "Could not unlock '#{unit.name}'" }
+        end
+      end
     end
 
     # Wakes the subscriptions this instance holds when the head moved: only

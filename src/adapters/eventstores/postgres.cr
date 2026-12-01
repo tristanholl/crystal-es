@@ -585,7 +585,7 @@ module ES
         return Set(String).new if upto <= after
 
         rows = queryable.query_all(
-          %(WITH slice AS (SELECT header->>'event_handle' AS handle FROM "eventstore"."events" WHERE (#{LOG_TRANSACTION}, id) > ($1::xid8, $2) AND (#{LOG_TRANSACTION}, id) <= ($3::xid8, $4) ORDER BY #{LOG_TRANSACTION}, id LIMIT $5) SELECT handle, (SELECT count(*) FROM slice) FROM slice GROUP BY handle),
+          HANDLES_BETWEEN_QUERY,
           after.transaction_id.to_s, after.id, upto.transaction_id.to_s, upto.id, limit.to_i64 + 1,
           as: {String?, Int64}
         )
@@ -626,6 +626,10 @@ module ES
       # The expression positions are ordered by. It must stay identical to the
       # one in LOG_POSITION_INDEX, or the planner will not use the index.
       private LOG_TRANSACTION = %(COALESCE(transaction_id, '0'::xid8))
+
+      # :nodoc:
+      # The query of `handles_between`, a constant so a spec can check its plan
+      HANDLES_BETWEEN_QUERY = %(WITH slice AS (SELECT header->>'event_handle' AS handle FROM "eventstore"."events" WHERE (#{LOG_TRANSACTION}, id) > ($1::xid8, $2) AND (#{LOG_TRANSACTION}, id) <= ($3::xid8, $4) ORDER BY #{LOG_TRANSACTION}, id LIMIT $5) SELECT handle, (SELECT count(*) FROM slice) FROM slice GROUP BY handle)
 
       @log_ready : Bool? = nil
 

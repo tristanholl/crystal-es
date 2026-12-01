@@ -144,6 +144,8 @@ subscriptions = ES::Subscriptions.new(listen_url: url, max_concurrency: 8)
 - **A handler that `await`s another subscription gives its turn up while it waits**, so the subscription it waits for can run, even with `max_concurrency: 1`. It keeps its connection, though: a reactor is still in its transaction. Afterwards it finishes its page even if every turn is taken meanwhile, rather than wait for one while its transaction may hold locks the others wait on. So connections in use can exceed `max_concurrency` by the number of handlers awaiting.
 - **`stop` doesn't wait for the queue.** Subscriptions waiting for their turn stop at once; those processing finish the event or batch at hand.
 
+An instance lets go of subscriptions all at once: on `stop`, and when a rebalance gives some up to another instance. A handler that `await`s a subscription let go together with its own then waits for nothing, and may time out. Its event is rolled back and processed again by the next instance holding the subscription, but the timeout counts as a failed attempt.
+
 ## Specs and scripts
 
 `catch_up` runs the subscriptions in the calling fiber instead of in the background, until they have processed everything appended so far, then returns. That includes the events the reactors append on the way, and the handlers those reach in turn. Use it in specs and one-off scripts, in place of `start` and `await`:

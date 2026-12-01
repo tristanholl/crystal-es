@@ -340,6 +340,23 @@ describe ES::EventStoreAdapters::Postgres do
         plan.should contain("events_log_position_idx")
       end
 
+      it "uses the log position index to list the types between two positions" do
+        store = PostgresReadLogSpec.fresh_store
+        store.append(added("a"))
+        head = store.log_head
+        plan = PostgresReadLogSpec.db.using_connection do |connection|
+          connection.exec "SET enable_seqscan = off"
+          rows = connection.query_all(
+            "EXPLAIN #{ES::EventStoreAdapters::Postgres::HANDLES_BETWEEN_QUERY}",
+            "0", 0_i64, head.transaction_id.to_s, head.id, 10_001_i64,
+            as: String
+          )
+          connection.exec "RESET enable_seqscan"
+          rows.join("\n")
+        end
+        plan.should contain("events_log_position_idx")
+      end
+
       it "lists only the types of events the head has passed" do
         store = PostgresReadLogSpec.fresh_store
         store.append(added("a"))
