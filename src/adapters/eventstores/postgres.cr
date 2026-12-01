@@ -576,6 +576,24 @@ module ES
         LogPage.new(events, last || head)
       end
 
+      # One read over the log position index, capped at `limit + 1` rows so a
+      # long gap (an instance that was down) costs no more than a broadcast.
+      # Every row carries the slice's size, which tells a capped slice apart.
+      def handles_between(after : LogPosition, upto : LogPosition, limit : Int32 = 10_000) : Set(String)?
+        raise ES::Exception::InvalidState.new("limit must be at least 1, got #{limit}") if limit < 1
+        require_log!
+        return Set(String).new if upto <= after
+
+        rows = queryable.query_all(
+          %(WITH slice AS (SELECT header->>'event_handle' AS handle FROM "eventstore"."events" WHERE (#{LOG_TRANSACTION}, id) > ($1::xid8, $2) AND (#{LOG_TRANSACTION}, id) <= ($3::xid8, $4) ORDER BY #{LOG_TRANSACTION}, id LIMIT $5) SELECT handle, (SELECT count(*) FROM slice) FROM slice GROUP BY handle),
+          after.transaction_id.to_s, after.id, upto.transaction_id.to_s, upto.id, limit.to_i64 + 1,
+          as: {String?, Int64}
+        )
+        return if rows.any? { |_, count| count > limit }
+
+        rows.compact_map(&.[0]).to_set
+      end
+
       # Runs the block in one READ COMMITTED transaction with a store bound to
       # it. Appends through that store run in savepoints, so a conflict rolls
       # back only the append that failed.

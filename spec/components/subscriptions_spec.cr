@@ -134,6 +134,64 @@ class SubStoreWithoutKinds < ES::SubscriptionStoreAdapters::InMemory
   end
 end
 
+# Counts log reads by the types they ask for, to tell which subscriptions
+# woke, and how many read at the same time. Can pretend not to know which
+# types were appended, or that too many were.
+class SubCountingStore < ES::EventStoreAdapters::InMemory
+  enum Listing
+    Known
+    TooMany
+    Unsupported
+  end
+
+  property listing = Listing::Known
+  property read_delay : Time::Span? = nil
+  getter reads = Hash(Array(String), Int32).new(0)
+  getter peak_reading = 0
+  @reading = 0
+
+  def read_log(after : LogPosition, limit : Int32 = 1000, handles : Array(String)? = nil, partition : {Int32, Int32}? = nil) : LogPage
+    handles.try { |types| @reads[types] += 1 }
+    @reading += 1
+    @peak_reading = Math.max(@peak_reading, @reading)
+    read_delay.try { |delay| sleep delay }
+    super
+  ensure
+    @reading -= 1
+  end
+
+  def handles_between(after : LogPosition, upto : LogPosition, limit : Int32 = 10_000) : Set(String)?
+    case listing
+    in .known?       then super
+    in .too_many?    then nil
+    in .unsupported? then raise ES::Exception::NotImplemented.new("no listing")
+    end
+  end
+end
+
+# Resumes SubCounter1 from inside its own transaction and awaits it. On the
+# in-memory store, SubCounter1's transaction then waits for this one, like a
+# Postgres append waiting on a row this transaction locked.
+class SubAwaitCounter < ES::Reactor
+  class_property subscriptions : ES::Subscriptions? = nil
+  class_property results = [] of Bool
+
+  def call(event : SubOrderPlaced)
+    subscriptions = SubAwaitCounter.subscriptions || raise "no subscriptions"
+    subscriptions.resume(SubCounter1)
+    SubAwaitCounter.results << subscriptions.await(SubCounter1, event, timeout: 200.milliseconds)
+  end
+end
+
+# Subscriptions that only wake when told to, never on a timer
+private def quiet_subscriptions(store : ES::EventStore, bus, handlers, max_concurrency : Int32? = nil) : ES::Subscriptions
+  ES::Subscriptions.new(
+    bus: bus, event_store: store, event_handlers: handlers, projection_database: nil,
+    poll_interval: 5.milliseconds, rebalance_interval: 1.minute,
+    max_concurrency: max_concurrency,
+  )
+end
+
 # Polls until the block is truthy, failing after `timeout`
 private def eventually(timeout = 3.seconds, &block : -> Bool) : Nil
   deadline = Time.utc + timeout
@@ -490,6 +548,125 @@ describe ES::Subscriptions do
     eventually { SubCounter1.seen == [1, 1] }
   ensure
     subs.try(&.stop)
+  end
+
+  describe "wake-ups" do
+    it "wakes only the subscriptions handling a type that was appended" do
+      store = SubCountingStore.new
+      handlers = sub_handlers
+      bus = sub_bus(store, handlers, SubCounter1)
+      bus.subscribe(SubOrderShipped, SubShipmentLog)
+      subs = quiet_subscriptions(store, bus, handlers)
+      subs.start
+      store.append(placed(1))
+      eventually { SubCounter1.seen == [1] }
+      # Past the first look, which wakes every subscription
+      sleep 50.milliseconds
+      shipped_reads = store.reads[[SubOrderShipped.handle]]
+
+      (2..4).each do |number|
+        store.append(placed(number))
+        sleep 10.milliseconds
+      end
+      eventually { SubCounter1.seen == [1, 2, 3, 4] }
+      sleep 50.milliseconds
+      store.reads[[SubOrderShipped.handle]].should eq(shipped_reads)
+
+      store.append(SubOrderShipped.new(actor_id: nil, command_handler: "test", number: 5, aggregate_id: UUID.v7, aggregate_version: 1))
+      eventually { SubShipmentLog.seen == [5] }
+    ensure
+      subs.try(&.stop)
+    end
+
+    it "wakes every subscription when the event store can't tell which types were appended" do
+      [SubCountingStore::Listing::TooMany, SubCountingStore::Listing::Unsupported].each do |listing|
+        store = SubCountingStore.new
+        store.listing = listing
+        handlers = sub_handlers
+        bus = sub_bus(store, handlers, SubCounter1)
+        bus.subscribe(SubOrderShipped, SubShipmentLog)
+        subs = quiet_subscriptions(store, bus, handlers)
+        subs.start
+        sleep 50.milliseconds
+        shipped_reads = store.reads[[SubOrderShipped.handle]]
+
+        (1..3).each do |number|
+          store.append(placed(number))
+          sleep 10.milliseconds
+        end
+        eventually { SubCounter1.seen == [1, 2, 3] }
+        eventually { store.reads[[SubOrderShipped.handle]] >= shipped_reads + 3 }
+        SubCounter1.seen.clear
+      ensure
+        subs.try(&.stop)
+      end
+    end
+  end
+
+  describe "max_concurrency" do
+    it "lets no more subscriptions than that process at once" do
+      store = SubCountingStore.new
+      store.read_delay = 5.milliseconds
+      handlers = sub_handlers
+      bus = sub_bus(store, handlers, SubCounter1, SubCounter2, SubCounter3, SubCounter4, SubOrderLog, SubShipOrder)
+      subs = quiet_subscriptions(store, bus, handlers, max_concurrency: 2)
+      subs.configure(SubShipOrder, start: :beginning)
+      subs.start
+
+      (1..5).each { |number| store.append(placed(number)) }
+
+      eventually { [SubCounter1.seen, SubCounter2.seen, SubCounter3.seen, SubCounter4.seen, SubShipOrder.seen].all? { |seen| seen.size == 5 } }
+      store.peak_reading.should eq(2)
+    ensure
+      subs.try(&.stop)
+    end
+
+    it "stops at once with subscriptions waiting for their turn" do
+      store = SubCountingStore.new
+      store.read_delay = 100.milliseconds
+      handlers = sub_handlers
+      bus = sub_bus(store, handlers, SubCounter1, SubCounter2, SubCounter3, SubCounter4, SubOrderLog, SubShipOrder)
+      subs = quiet_subscriptions(store, bus, handlers, max_concurrency: 1)
+      subs.start
+      eventually { store.peak_reading == 1 }
+      reads = store.reads.values.sum
+
+      elapsed = Time.measure { subs.stop }
+      # Only the read under way when it stopped, none of those waiting
+      store.reads.values.sum.should eq(reads)
+      elapsed.should be < 1.second
+    end
+
+    it "doesn't wait for a slot again after await, while the one holding it waits on the transaction" do
+      store = ES::EventStoreAdapters::InMemory.new
+      handlers = sub_handlers
+      subs = quiet_subscriptions(store, sub_bus(store, handlers, SubAwaitCounter, SubCounter1), handlers, max_concurrency: 1)
+      SubAwaitCounter.subscriptions = subs
+      subs.start
+      subs.pause(SubCounter1)
+      sleep 50.milliseconds
+
+      store.append(placed(1))
+
+      # SubCounter1 takes the slot during the await and blocks on the
+      # transaction, so the await times out; the reactor then commits
+      # without its slot back, and SubCounter1 goes on
+      eventually { SubCounter1.seen == [1] }
+      SubAwaitCounter.results.should eq([false])
+    ensure
+      subs.try(&.stop)
+      SubAwaitCounter.subscriptions = nil
+      SubAwaitCounter.results.clear
+    end
+
+    it "refuses less than one" do
+      store = ES::EventStoreAdapters::InMemory.new
+      handlers = sub_handlers
+
+      expect_raises(ES::Exception::InvalidState, /max_concurrency must be at least 1, got 0/) do
+        quiet_subscriptions(store, sub_bus(store, handlers, SubCounter1), handlers, max_concurrency: 0)
+      end
+    end
   end
 
   it "lets one instance at a time hold a subscription's lock" do

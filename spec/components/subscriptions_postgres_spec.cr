@@ -83,6 +83,34 @@ class SubPgShipOrder < ES::Reactor
   end
 end
 
+# Resumes the projection it then waits for, from inside its own turn
+class SubPgAwaitProjection < ES::Reactor
+  class_property subscriptions : ES::Subscriptions? = nil
+  class_property results = [] of Bool
+
+  def call(event : SubPgPlaced)
+    subscriptions = SubPgAwaitProjection.subscriptions || raise "no subscriptions"
+    subscriptions.resume(SubPgOrdersAtomic)
+    SubPgAwaitProjection.results << subscriptions.await(SubPgOrdersAtomic, event, timeout: 2.seconds)
+  end
+end
+
+# Handles shipments only
+class SubPgShipmentLog < ES::Reactor
+  def call(event : SubPgShipped)
+  end
+end
+
+# Counts log reads by the types they ask for, to tell which subscriptions woke
+class SubPgCountingStore < ES::EventStoreAdapters::Postgres
+  getter reads = Hash(Array(String), Int32).new(0)
+
+  def read_log(after : LogPosition, limit : Int32 = 1000, handles : Array(String)? = nil, partition : {Int32, Int32}? = nil) : LogPage
+    handles.try { |types| @reads[types] += 1 }
+    super
+  end
+end
+
 module PostgresSubscriptionsSpec
   URL = ENV["ES_TEST_DATABASE_URL"]?
 
@@ -118,13 +146,13 @@ module PostgresSubscriptionsSpec
     bus
   end
 
-  def self.subscriptions(store : ES::EventStore, bus, listen = false, kinds : ES::Subscriptions::Kinds = ES::Subscriptions::Kinds::All) : ES::Subscriptions
+  def self.subscriptions(store : ES::EventStore, bus, listen = false, kinds : ES::Subscriptions::Kinds = ES::Subscriptions::Kinds::All, max_concurrency : Int32? = nil) : ES::Subscriptions
     ES::Subscriptions.new(
       bus: bus, event_store: store, event_handlers: handlers, projection_database: db,
       listen_url: listen ? URL : nil,
       poll_interval: 20.milliseconds, rebalance_interval: 100.milliseconds,
       max_attempts: 2, retry_base_delay: 1.millisecond, retry_max_delay: 5.milliseconds,
-      kinds: kinds,
+      kinds: kinds, max_concurrency: max_concurrency,
     )
   end
 
@@ -170,6 +198,8 @@ describe "ES::Subscriptions on Postgres" do
       SubPgOrdersAtomic.fail_on = nil
       SubPgOrdersAtomic.missing_key_on = nil
       SubPgShipOrder.seen.clear
+      SubPgAwaitProjection.subscriptions = nil
+      SubPgAwaitProjection.results.clear
     end
 
     it "fills an empty atomic projection from the beginning and keeps its position next to its rows" do
@@ -430,6 +460,53 @@ describe "ES::Subscriptions on Postgres" do
     ensure
       reacting.try(&.stop)
       projecting.try(&.stop)
+    end
+
+    # With one slot, a reactor holding it while awaiting a projection would
+    # keep the projection from ever running
+    it "lets a reactor await a projection of its own instance with max_concurrency" do
+      store = PostgresSubscriptionsSpec.fresh
+      subs = PostgresSubscriptionsSpec.subscriptions(store, PostgresSubscriptionsSpec.bus(store, SubPgAwaitProjection, SubPgOrdersAtomic), listen: true, max_concurrency: 1)
+      SubPgAwaitProjection.subscriptions = subs
+      subs.start
+      subs.pause(SubPgOrdersAtomic)
+      # Long enough for the projection to have read its paused state
+      sleep 200.milliseconds
+
+      store.append(PostgresSubscriptionsSpec.placed(1))
+
+      PostgresSubscriptionsSpec.eventually { SubPgAwaitProjection.results.size == 1 }
+      SubPgAwaitProjection.results.should eq([true])
+      PostgresSubscriptionsSpec.numbers("orders_atomic").should eq([1])
+    ensure
+      subs.try(&.stop)
+    end
+
+    it "wakes a subscription only for the types it handles, listening for appends" do
+      PostgresSubscriptionsSpec.fresh
+      store = SubPgCountingStore.new(PostgresSubscriptionsSpec.db, nil, nil)
+      bus = PostgresSubscriptionsSpec.bus(store, SubPgOrdersAtomic)
+      bus.subscribe(SubPgShipped, SubPgShipmentLog)
+      subs = ES::Subscriptions.new(
+        bus: bus, event_store: store, event_handlers: PostgresSubscriptionsSpec.handlers, projection_database: PostgresSubscriptionsSpec.db,
+        listen_url: PostgresSubscriptionsSpec::URL, poll_interval: 1.minute, rebalance_interval: 1.minute,
+      )
+      subs.start
+      store.append(PostgresSubscriptionsSpec.placed(1))
+      PostgresSubscriptionsSpec.eventually { PostgresSubscriptionsSpec.numbers("orders_atomic") == [1] }
+      # Past the first look, which wakes every subscription
+      sleep 100.milliseconds
+      shipped_reads = store.reads[[SubPgShipped.handle]]
+
+      (2..3).each do |number|
+        store.append(PostgresSubscriptionsSpec.placed(number))
+        sleep 20.milliseconds
+      end
+      PostgresSubscriptionsSpec.eventually { PostgresSubscriptionsSpec.numbers("orders_atomic") == [1, 2, 3] }
+      sleep 100.milliseconds
+      store.reads[[SubPgShipped.handle]].should eq(shipped_reads)
+    ensure
+      subs.try(&.stop)
     end
   else
     pending "runs the subscription scenarios against Postgres (set ES_TEST_DATABASE_URL)", tags: "db" do

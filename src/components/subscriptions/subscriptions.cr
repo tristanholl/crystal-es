@@ -49,6 +49,11 @@ module ES
     # saves how far it got
     private SKIP_SAVE_INTERVAL = 5.seconds
 
+    # How many events the wake-up looks through to find out whom they concern.
+    # Past that (an instance that was down, a large import) it wakes every
+    # subscription instead, which costs no more than reading them would.
+    private WAKE_SCAN_LIMIT = 10_000
+
     # The state of one subscription, as `status` reports it
     struct Status
       # `reactor:OnOrderPlaced`, with `#<partition>/<partitions>` when partitioned
@@ -144,6 +149,14 @@ module ES
     @stopping = false
     @mutex = Mutex.new
     @store : ES::SubscriptionStore
+    # Whether the event store tells which types were appended, so that only
+    # the subscriptions handling them are woken
+    @targeted_wakeups = true
+    # With `max_concurrency`, one item per subscription allowed to process
+    # at once, and the fibers holding one
+    @slots : Channel(Nil)? = nil
+    @slot_holders = Set(Fiber).new
+    @slot_mutex = Mutex.new
 
     # All arguments are optional: the bus, event store, event handlers and
     # projection database default to the ones in `ES::Config`, and the store
@@ -161,10 +174,17 @@ module ES
     #   among those that process it. Every handler in the bus stays known, so
     #   `await`, `status` and the operations work for all of them; the bus
     #   should be the same in every instance.
+    # - `max_concurrency`: how many subscriptions of this instance may process
+    #   events at the same time; the others wait for their turn. Each one
+    #   processing holds a database connection, so keep it below the size of
+    #   the connection pools they use (see the docs). Unlimited by default.
     #
     # ```
     # # An instance that only runs reactors, next to others that run projections
     # subscriptions = ES::Subscriptions.new(kinds: :reactors)
+    #
+    # # Never more than 8 subscriptions reading or writing at once
+    # subscriptions = ES::Subscriptions.new(max_concurrency: 8)
     # ```
     def initialize(
       @bus : ES::EventBus(Handler) = ES::Config.event_bus,
@@ -180,9 +200,17 @@ module ES
       @retry_max_delay : Time::Span = 5.minutes,
       @instance_id : String = UUID.v7.to_s,
       @kinds : Kinds = Kinds::All,
+      max_concurrency : Int32? = nil,
     )
       raise ES::Exception::InvalidState.new("max_attempts must be at least 1, got #{@max_attempts}") if @max_attempts < 1
       raise ES::Exception::InvalidState.new("kinds must name reactors, projections or both") if @kinds == Kinds::None
+      if limit = max_concurrency
+        raise ES::Exception::InvalidState.new("max_concurrency must be at least 1, got #{limit}") if limit < 1
+
+        slots = Channel(Nil).new(limit)
+        limit.times { slots.send(nil) }
+        @slots = slots
+      end
       @store = store || @event_store.subscription_store(listen_url)
     end
 
@@ -254,7 +282,14 @@ module ES
       @mutex.synchronize do
         return if @stopping || !(@started || @caught_up)
         @stopping = true
-        @units.try(&.select(&.owned?).each { |unit| release(unit) })
+        owned = @units.try(&.select(&.owned?)) || [] of Unit
+        # All told first, so they finish what they are at side by side, and
+        # none waiting for a slot takes one up to read a page
+        owned.each do |unit|
+          unit.stopping = true
+          unit.signal
+        end
+        owned.each { |unit| release(unit) }
       end
 
       if @started
@@ -403,13 +438,15 @@ module ES
       deadline = Time.utc + timeout
       pending = units_for(handler)
       interval = 10.milliseconds
-      loop do
-        pending.reject! { |unit| reached?(unit, position) }
-        return true if pending.empty?
-        return false if Time.utc >= deadline
+      without_slot do
+        loop do
+          pending.reject! { |unit| reached?(unit, position) }
+          break true if pending.empty?
+          break false if Time.utc >= deadline
 
-        sleep Math.min(interval, deadline - Time.utc)
-        interval = Math.min(interval * 2, 500.milliseconds)
+          sleep Math.min(interval, deadline - Time.utc)
+          interval = Math.min(interval * 2, 500.milliseconds)
+        end
       end
     end
 
@@ -740,22 +777,51 @@ module ES
       @store.unlock(unit.name) if unlock
     end
 
-    # Wakes the subscriptions this instance holds when the head moved
+    # Wakes the subscriptions this instance holds when the head moved: only
+    # those handling a type appended since, or all when that is unknown
+    #
+    # Leaving one asleep loses nothing. A subscription reads up to the head
+    # whenever it runs, and one woken while busy runs again once done, so it
+    # has read past every event of its types that a wake-up saw. One acquired
+    # later reads from its saved position at once. It also wakes every
+    # `rebalance_interval` regardless, in case a wake-up went wrong.
     private def wake_loop : Nil
-      head = LogPosition::ZERO
+      head : LogPosition? = nil
       until @stopping
         begin
           @store.wait_for_appends(@poll_interval)
           latest = @event_store.log_head
-          if latest != head
-            head = latest
-            units.each { |unit| unit.signal if unit.owned? }
+          next if latest == head
+
+          appended = head.try { |previous| appended_handles(previous, latest) }
+          head = latest
+          units.each do |unit|
+            next unless unit.owned?
+            unit.signal if appended.nil? || unit.handles.any? { |handle| appended.includes?(handle) }
           end
         rescue ex
           Log.error(exception: ex) { "Waiting for appends failed" }
           sleep @poll_interval
         end
       end
+    end
+
+    # The types appended after `previous` up to `latest`, or nil to wake
+    # every subscription: on the first look, if the head went back (it
+    # shouldn't), past `WAKE_SCAN_LIMIT` events, on an event store that
+    # can't tell, or if asking failed
+    private def appended_handles(previous : LogPosition, latest : LogPosition) : Set(String)?
+      return unless @targeted_wakeups && latest > previous
+
+      @event_store.handles_between(previous, latest, WAKE_SCAN_LIMIT)
+    rescue ES::Exception::NotImplemented
+      Log.info { "#{@event_store.class.name} can't tell which types were appended: every subscription wakes on every append" }
+      @targeted_wakeups = false
+      nil
+    rescue ex
+      # Waking all costs queries, waking none would delay delivery
+      Log.warn(exception: ex) { "Could not tell which types were appended: waking every subscription" }
+      nil
     end
 
     # Processes one subscription until it is released
@@ -777,7 +843,10 @@ module ES
             next
           end
 
-          more = process_page(unit)
+          more = with_slot(unit) { process_page(unit) }
+          # Woken while waiting for a slot, to stop or read its state again
+          next if more.nil?
+
           if attempts > 0
             @store.update_status(unit.name, ES::SubscriptionStore::RUNNING)
             attempts = 0
@@ -788,7 +857,7 @@ module ES
           unit.refresh = true
         rescue ex : HandlerFailure
           attempts += 1
-          status = attempts >= @max_attempts ? ES::SubscriptionStore::PAUSED : ES::SubscriptionStore::FAILING
+          status = failure_status(attempts)
           # Only the shortened message at error level: database errors carry row
           # values, which may be decrypted body data, in their later lines
           Log.error { "'#{unit.name}' failed at #{ex.position} (attempt #{attempts} of #{@max_attempts}): #{failure_message(ex)}" }
@@ -835,6 +904,69 @@ module ES
       state
     end
 
+    # Runs the block once one of the `max_concurrency` slots is free, so that
+    # never more subscriptions process at once. A wake-up that stops the
+    # subscription, or has it read its state again, ends the wait without
+    # running the block: nil then.
+    private def with_slot(unit : Unit, & : -> Bool) : Bool?
+      slots = @slots
+      return yield if slots.nil?
+
+      loop do
+        select
+        when slots.receive
+          break
+        when unit.wake.receive
+          return if unit.stopping? || unit.refresh?
+        end
+      end
+      if unit.stopping?
+        slots.send(nil)
+        return
+      end
+
+      @slot_mutex.synchronize { @slot_holders << Fiber.current }
+      begin
+        yield
+      ensure
+        give_slot_up(slots)
+      end
+    end
+
+    # Gives the calling subscription's slot up while the block runs: a
+    # handler awaiting another subscription would otherwise hold a slot the
+    # other one may be waiting for.
+    #
+    # Takes one back after only if one is free, and otherwise finishes its
+    # page over the limit. Waiting for one could wait forever: the handler is
+    # still in its transaction, and whoever took the slot may be waiting on
+    # that transaction's locks, a wait Postgres can't see to break.
+    private def without_slot(&)
+      slots = @slots
+      return yield unless slots && give_slot_up(slots)
+
+      begin
+        yield
+      ensure
+        select
+        when slots.receive
+          @slot_mutex.synchronize { @slot_holders << Fiber.current }
+        else
+        end
+      end
+    end
+
+    # Returns the calling fiber's slot, if it holds one
+    private def give_slot_up(slots : Channel(Nil)) : Bool
+      held = @slot_mutex.synchronize do
+        next false unless @slot_holders.includes?(Fiber.current)
+        @slot_holders.delete(Fiber.current)
+        true
+      end
+      slots.send(nil) if held
+      held
+    end
+
     private def wait(unit : Unit, timeout : Time::Span) : Nil
       select
       when unit.wake.receive
@@ -849,6 +981,11 @@ module ES
       error = failure.error
       first_line = error.message.to_s.each_line.first? || ""
       "#{error.class.name}: #{first_line}"[0, 300]
+    end
+
+    # Paused once out of attempts, failing until then
+    private def failure_status(attempts : Int32) : String
+      attempts >= @max_attempts ? ES::SubscriptionStore::PAUSED : ES::SubscriptionStore::FAILING
     end
 
     private def backoff(attempts : Int32) : Time::Span

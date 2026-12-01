@@ -121,6 +121,29 @@ private def log_scenarios(&build : -> ES::EventStore)
     end
   end
 
+  it "lists the types appended between two positions, or nil past the limit" do
+    store = build.call
+    start = store.log_head
+    store.handles_between(start, start).should eq(Set(String).new)
+
+    store.append(added("a"))
+    middle = store.log_head
+    store.append(removed("b"))
+    store.append(removed("c"))
+    head = store.log_head
+
+    store.handles_between(start, head).should eq(Set{LogItemAdded.handle, LogItemRemoved.handle})
+    store.handles_between(middle, head).should eq(Set{LogItemRemoved.handle})
+    store.handles_between(start, middle).should eq(Set{LogItemAdded.handle})
+    store.handles_between(head, head).should eq(Set(String).new)
+    store.handles_between(head, start).should eq(Set(String).new)
+    # The limit counts events, not types: two of one type are two
+    store.handles_between(middle, head, limit: 2).should eq(Set{LogItemRemoved.handle})
+    store.handles_between(middle, head, limit: 1).should be_nil
+    store.transaction(&.handles_between(start, head)).should eq(Set{LogItemAdded.handle, LogItemRemoved.handle})
+    expect_raises(ES::Exception::InvalidState, /limit/) { store.handles_between(start, head, limit: 0) }
+  end
+
   it "refuses invalid options" do
     store = build.call
 
@@ -315,6 +338,32 @@ describe ES::EventStoreAdapters::Postgres do
           rows.join("\n")
         end
         plan.should contain("events_log_position_idx")
+      end
+
+      it "lists only the types of events the head has passed" do
+        store = PostgresReadLogSpec.fresh_store
+        store.append(added("a"))
+        before = store.log_head
+        inserted = Channel(Nil).new
+        release = Channel(Nil).new
+        done = Channel(Nil).new
+
+        spawn do
+          store.transaction do |bound|
+            bound.append(removed("slow"))
+            inserted.send(nil)
+            release.receive
+          end
+          done.send(nil)
+        end
+
+        inserted.receive
+        store.append(added("fast"))
+        store.handles_between(before, store.log_head).should eq(Set(String).new)
+
+        release.send(nil)
+        done.receive
+        store.handles_between(before, store.log_head).should eq(Set{LogItemAdded.handle, LogItemRemoved.handle})
       end
     else
       pending "runs the log scenarios against Postgres (set ES_TEST_DATABASE_URL)", tags: "db" do
