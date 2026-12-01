@@ -117,14 +117,113 @@ private def sub_bus(store : ES::EventStore, handlers : ES::EventHandlers, *react
   bus
 end
 
-private def subscriptions(store : ES::EventStore, bus, handlers, instance = UUID.v7.to_s, kinds : ES::Subscriptions::Kinds = ES::Subscriptions::Kinds::All, subscription_store : ES::SubscriptionStore? = nil) : ES::Subscriptions
+private def subscriptions(
+  store : ES::EventStore,
+  bus,
+  handlers,
+  instance = UUID.v7.to_s,
+  kinds : ES::Subscriptions::Kinds = ES::Subscriptions::Kinds::All,
+  subscription_store : ES::SubscriptionStore? = nil,
+  poll_interval : Time::Span = 5.milliseconds,
+  rebalance_interval : Time::Span = 30.milliseconds,
+  max_concurrency : Int32? = nil,
+) : ES::Subscriptions
   ES::Subscriptions.new(
     bus: bus, event_store: store, event_handlers: handlers, projection_database: nil,
     store: subscription_store,
-    poll_interval: 5.milliseconds, rebalance_interval: 30.milliseconds,
+    poll_interval: poll_interval, rebalance_interval: rebalance_interval,
     max_attempts: 3, retry_base_delay: 1.millisecond, retry_max_delay: 5.milliseconds,
-    instance_id: instance, kinds: kinds,
+    instance_id: instance, kinds: kinds, max_concurrency: max_concurrency,
   )
+end
+
+# Instrumented in-memory store for verifying targeted wake-ups, upto bounds,
+# scan-cap fallback, bounded concurrency in read_log, and compatibility with
+# stores lacking the new methods.
+class SubCountingStore < ES::EventStoreAdapters::InMemory
+  property max_scan_override : Int32? = nil
+  property? reject_handles_between : Bool = false
+  property? reject_upto : Bool = false
+  property read_delay : Time::Span? = nil
+  property read_entered : Channel(Nil)? = nil
+  property read_gate : Channel(Nil)? = nil
+
+  getter peak_read_in_flight : Int32 = 0
+
+  @calls_mutex = Mutex.new
+  @read_in_flight : Int32 = 0
+  @read_log_calls = [] of {Array(String)?, ES::EventStore::LogPosition?}
+
+  def read_log(after : LogPosition, limit : Int32 = 1000, handles : Array(String)? = nil, partition : {Int32, Int32}? = nil, upto : LogPosition? = nil) : LogPage
+    raise ES::Exception::NotImplemented.new("no upto") if @reject_upto && !upto.nil?
+    @calls_mutex.synchronize do
+      @read_log_calls << {handles, upto}
+      @read_in_flight += 1
+      @peak_read_in_flight = @read_in_flight if @read_in_flight > @peak_read_in_flight
+    end
+    begin
+      if gate = @read_gate
+        if entered = @read_entered
+          select
+          when entered.send(nil)
+          else
+          end
+        end
+        gate.receive?
+      elsif delay = @read_delay
+        sleep delay
+      end
+      super(after, limit, handles, partition, upto)
+    ensure
+      @calls_mutex.synchronize { @read_in_flight -= 1 }
+    end
+  end
+
+  def handles_between(after : LogPosition, upto : LogPosition, max_scan : Int32 = 10_000) : Set(String)?
+    raise ES::Exception::NotImplemented.new("no handles_between") if @reject_handles_between
+    super(after, upto, @max_scan_override || max_scan)
+  end
+
+  def reset_counts : Nil
+    @calls_mutex.synchronize do
+      @read_log_calls.clear
+      @peak_read_in_flight = 0
+    end
+  end
+
+  def read_log_calls_for(handle : String) : Array({Array(String)?, ES::EventStore::LogPosition?})
+    @calls_mutex.synchronize do
+      @read_log_calls.select { |handles, _| handles.try(&.includes?(handle)) || false }
+    end
+  end
+end
+
+class SubConcurrencyTracker < ES::Reactor
+  @@mutex = Mutex.new
+  class_property seen = [] of Int32
+
+  def self.reset : Nil
+    @@mutex.synchronize { @@seen.clear }
+  end
+
+  def call(event : SubOrderPlaced)
+    @@mutex.synchronize { @@seen << number_of(event) }
+  end
+end
+
+class SubLegacyEventHandlers < ES::EventHandlers
+  def register_alias(handle : String, event_class : ES::Event.class) : Nil
+    @event_handles[handle] = event_class
+  end
+end
+
+# An event carrying a legacy handle that maps to SubOrderPlaced via EventHandlers
+class SubLegacyOrderPlaced < ES::Event
+  include ::ES::EventDSL
+
+  define_event "sub_order", "subscriptions_test.legacy_order_placed" do
+    attribute :number, Int32
+  end
 end
 
 # A subscription store written for a version without kinds
@@ -153,6 +252,7 @@ describe ES::Subscriptions do
     SubShipOrder.failing = nil
     SubOrderLog.seen.clear
     SubShipmentLog.seen.clear
+    SubConcurrencyTracker.reset
     {% for index in 1..4 %}
       SubCounter{{ index }}.seen.clear
     {% end %}
@@ -686,6 +786,184 @@ describe ES::Subscriptions do
       expect_raises(ES::Exception::InvalidState, /stopped/) { caught_up.start }
     ensure
       started.try(&.stop)
+    end
+  end
+
+  describe "targeted wake-ups" do
+    it "wakes only subscriptions handling the appended event type and passes upto" do
+      store = SubCountingStore.new
+      handlers = sub_handlers
+      bus = ES::EventBus(ES::Reactor.class | ES::Projection.class).new(event_store: store, event_handlers: handlers)
+      bus.subscribe(SubOrderPlaced, SubCounter1)
+      bus.subscribe(SubOrderShipped, SubShipmentLog)
+
+      # Long rebalance interval so only wake_loop drives wake-ups during the spec
+      subs = subscriptions(store, bus, handlers, poll_interval: 5.milliseconds, rebalance_interval: 30.seconds)
+      subs.start
+      # Wait for both units' initial startup read_log to finish
+      eventually do
+        store.read_log_calls_for(SubOrderPlaced.handle).size >= 1 &&
+          store.read_log_calls_for(SubOrderShipped.handle).size >= 1
+      end
+      store.reset_counts
+
+      # Append SubOrderPlaced: only SubCounter1 should wake; SubShipmentLog must not read
+      (1..3).each { |number| store.append(placed(number)) }
+      eventually { SubCounter1.seen == [1, 2, 3] }
+      sleep 50.milliseconds
+
+      store.read_log_calls_for(SubOrderShipped.handle).size.should eq(0)
+      placed_calls = store.read_log_calls_for(SubOrderPlaced.handle)
+      placed_calls.should_not be_empty
+      placed_calls.any? { |_, upto| !upto.nil? }.should be_true
+
+      # Append SubOrderShipped: now SubShipmentLog wakes promptly
+      store.append(SubOrderShipped.new(actor_id: nil, command_handler: "test", number: 42, aggregate_id: UUID.v7, aggregate_version: 1))
+      eventually { SubShipmentLog.seen == [42] }
+    ensure
+      subs.try(&.stop)
+    end
+
+    it "falls back to broadcasting to all owned units when the gap exceeds max_scan" do
+      store = SubCountingStore.new
+      store.max_scan_override = 2
+      handlers = sub_handlers
+      bus = ES::EventBus(ES::Reactor.class | ES::Projection.class).new(event_store: store, event_handlers: handlers)
+      bus.subscribe(SubOrderPlaced, SubCounter1)
+      bus.subscribe(SubOrderShipped, SubShipmentLog)
+
+      subs = subscriptions(store, bus, handlers, poll_interval: 30.milliseconds, rebalance_interval: 30.seconds)
+      subs.start
+      eventually do
+        store.read_log_calls_for(SubOrderPlaced.handle).size >= 1 &&
+          store.read_log_calls_for(SubOrderShipped.handle).size >= 1
+      end
+      store.reset_counts
+
+      # Appending 3 events in one batch exceeds max_scan (2), returning nil
+      # from handles_between and waking every owned unit
+      store.append([placed(1), placed(2), placed(3)])
+      eventually { SubCounter1.seen == [1, 2, 3] }
+      eventually { store.read_log_calls_for(SubOrderShipped.handle).size >= 1 }
+    ensure
+      subs.try(&.stop)
+    end
+
+    it "still catches up a newly acquired lagging unit even when wake_loop starts at log_head" do
+      store = SubCountingStore.new
+      handlers = sub_handlers
+      (1..4).each { |number| store.append(placed(number)) }
+
+      subs = subscriptions(store, sub_bus(store, handlers, SubCounter1), handlers, poll_interval: 30.seconds, rebalance_interval: 30.seconds)
+      subs.configure(SubCounter1, start: :beginning).start
+
+      eventually { SubCounter1.seen == [1, 2, 3, 4] }
+    ensure
+      subs.try(&.stop)
+    end
+
+    it "keeps working on custom event stores that do not implement handles_between or upto" do
+      store = SubCountingStore.new
+      store.reject_handles_between = true
+      store.reject_upto = true
+      handlers = sub_handlers
+      subs = subscriptions(store, sub_bus(store, handlers, SubCounter1), handlers)
+      subs.start
+
+      store.append(placed(1))
+      eventually { SubCounter1.seen == [1] }
+    ensure
+      subs.try(&.stop)
+    end
+
+    it "includes aliased event handles from EventHandlers in targeted wake-ups and reads" do
+      store = SubCountingStore.new
+      handlers = SubLegacyEventHandlers.new
+      handlers.register(SubOrderPlaced)
+      handlers.register_alias(SubLegacyOrderPlaced.handle, SubOrderPlaced)
+      bus = ES::EventBus(ES::Reactor.class | ES::Projection.class).new(event_store: store, event_handlers: handlers)
+      bus.subscribe(SubOrderPlaced, SubCounter1)
+
+      subs = subscriptions(store, bus, handlers, poll_interval: 5.milliseconds, rebalance_interval: 30.seconds)
+      subs.start
+      eventually { store.read_log_calls_for(SubOrderPlaced.handle).size >= 1 }
+
+      store.append(SubLegacyOrderPlaced.new(actor_id: nil, command_handler: "test", number: 7, aggregate_id: UUID.v7, aggregate_version: 1))
+      eventually { SubCounter1.seen == [7] }
+    ensure
+      subs.try(&.stop)
+    end
+  end
+
+  describe "max_concurrency" do
+    it "refuses max_concurrency below 1" do
+      store = ES::EventStoreAdapters::InMemory.new
+      handlers = sub_handlers
+
+      expect_raises(ES::Exception::InvalidState, /max_concurrency/) do
+        subscriptions(store, sub_bus(store, handlers, SubCounter1), handlers, max_concurrency: 0)
+      end
+      expect_raises(ES::Exception::InvalidState, /max_concurrency/) do
+        subscriptions(store, sub_bus(store, handlers, SubCounter1), handlers, max_concurrency: -2)
+      end
+    end
+
+    it "caps concurrent subscription page processing at max_concurrency" do
+      store = SubCountingStore.new
+      store.read_delay = 15.milliseconds
+      handlers = sub_handlers
+      subs = subscriptions(store, sub_bus(store, handlers, SubConcurrencyTracker), handlers, max_concurrency: 2, rebalance_interval: 30.seconds)
+      subs.configure(SubConcurrencyTracker, partitions: 20, start: :beginning)
+
+      (1..40).each { |number| store.append(placed(number)) }
+      subs.start
+
+      eventually(timeout: 5.seconds) { SubConcurrencyTracker.seen.size == 40 }
+      store.peak_read_in_flight.should be <= 2
+      store.peak_read_in_flight.should eq(2)
+      SubConcurrencyTracker.seen.sort.should eq((1..40).to_a)
+    ensure
+      subs.try(&.stop)
+    end
+
+    it "stops promptly when units are blocked waiting for a concurrency slot" do
+      store = SubCountingStore.new
+      entered = Channel(Nil).new(4)
+      gate = Channel(Nil).new
+      store.read_entered = entered
+      store.read_gate = gate
+      handlers = sub_handlers
+
+      (1..40).each { |number| store.append(placed(number)) }
+
+      subs = subscriptions(store, sub_bus(store, handlers, SubConcurrencyTracker), handlers, max_concurrency: 2, rebalance_interval: 30.seconds)
+      subs.configure(SubConcurrencyTracker, partitions: 20, start: :beginning)
+      subs.start
+
+      # Wait for both concurrency slots to be occupied while the other 18
+      # units queue up on the concurrency semaphore
+      2.times { entered.receive }
+
+      stopped = Channel(Nil).new(1)
+      spawn do
+        subs.stop
+        stopped.send(nil)
+      end
+
+      # Let stop mark all units stopping and close stop_channels, then unblock the 2 active reads
+      sleep 20.milliseconds
+      gate.close
+
+      select
+      when stopped.receive
+        # Stopped promptly without hanging on the 18 queued units
+      when timeout(2.seconds)
+        fail "subs.stop hung while units were waiting for concurrency slots"
+      end
+      store.peak_read_in_flight.should eq(2)
+    ensure
+      gate.try(&.close)
+      subs.try(&.stop)
     end
   end
 end

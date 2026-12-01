@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.12.5
+
+### Added
+
+- **Targeted subscription wake-ups.** When `log_head` moves, `ES::Subscriptions` now calls `EventStore#handles_between` once to discover which event types were appended and wakes only the owned subscriptions that handle them, passing the known head to `read_log(upto:)` so woken subscriptions run one query instead of two. Gaps larger than `max_scan` (10,000 events) or custom event stores without `handles_between` fall back to waking every owned subscription.
+- **`ES::EventStore#handles_between(after, upto, max_scan = 10_000)`** returns the distinct event handles in `(after, upto]`, or `nil` when more than `max_scan` events lie in that range. Implemented in both the Postgres (using `events_log_position_idx`) and in-memory adapters; not abstract, so custom adapters keep compiling.
+- **`ES::EventStore#read_log(..., upto:)`** accepts an optional upper bound previously returned by `log_head` to skip a duplicate `log_head` query. Custom adapters overriding the 4-argument `read_log` keep compiling and working via fallback.
+- **`ES::Subscriptions.new(max_concurrency:)`** bounds how many subscriptions in an instance run `load` and `process_page` at once (unbounded when nil, as before), preventing connection-pool exhaustion during startups, rebuilds and high fan-out bursts. Stopping or releasing a subscription cancels any wait for a slot immediately.
+- **`ES::EventHandlers#handles_for(event_class)`** returns every registered handle mapped to `event_class`; `ES::Subscriptions` includes all of them when matching and reading events.
+
+### Upgrading from 0.12.4
+
+- No changes needed.
+- Pass `max_concurrency:` to `ES::Subscriptions.new` if an instance owns more subscriptions than its database connection pool can serve concurrently (reserve connections for the advisory-lock session and wake loop).
+- A subclass of a bundled event store (`ES::EventStoreAdapters::Postgres` or `InMemory`) that overrides the 4-argument `read_log` is no longer called on targeted wake-ups, which pass `upto:`: add `upto : LogPosition? = nil` to the override.
+
 ## 0.12.4
 
 ### Added

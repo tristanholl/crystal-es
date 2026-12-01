@@ -118,13 +118,13 @@ module PostgresSubscriptionsSpec
     bus
   end
 
-  def self.subscriptions(store : ES::EventStore, bus, listen = false, kinds : ES::Subscriptions::Kinds = ES::Subscriptions::Kinds::All) : ES::Subscriptions
+  def self.subscriptions(store : ES::EventStore, bus, listen = false, kinds : ES::Subscriptions::Kinds = ES::Subscriptions::Kinds::All, max_concurrency : Int32? = nil) : ES::Subscriptions
     ES::Subscriptions.new(
       bus: bus, event_store: store, event_handlers: handlers, projection_database: db,
       listen_url: listen ? URL : nil,
       poll_interval: 20.milliseconds, rebalance_interval: 100.milliseconds,
       max_attempts: 2, retry_base_delay: 1.millisecond, retry_max_delay: 5.milliseconds,
-      kinds: kinds,
+      kinds: kinds, max_concurrency: max_concurrency,
     )
   end
 
@@ -430,6 +430,23 @@ describe "ES::Subscriptions on Postgres" do
     ensure
       reacting.try(&.stop)
       projecting.try(&.stop)
+    end
+
+    it "delivers events with targeted wake-ups and bounded concurrency on Postgres" do
+      store = PostgresSubscriptionsSpec.fresh
+      (1..10).each { |number| store.append(PostgresSubscriptionsSpec.placed(number)) }
+      bus = PostgresSubscriptionsSpec.bus(store, SubPgOrdersAtomic, SubPgShipOrder)
+      subs = PostgresSubscriptionsSpec.subscriptions(store, bus, listen: true, max_concurrency: 2)
+      subs.configure(SubPgOrdersAtomic, partitions: 4)
+      subs.start
+
+      (11..20).each { |number| store.append(PostgresSubscriptionsSpec.placed(number)) }
+      PostgresSubscriptionsSpec.eventually { PostgresSubscriptionsSpec.numbers("orders_atomic").size == 20 }
+      PostgresSubscriptionsSpec.eventually { SubPgShipOrder.seen.size >= 10 }
+      PostgresSubscriptionsSpec.numbers("orders_atomic").should eq((1..20).to_a)
+      SubPgShipOrder.seen.sort.should eq((11..20).to_a)
+    ensure
+      subs.try(&.stop)
     end
   else
     pending "runs the subscription scenarios against Postgres (set ES_TEST_DATABASE_URL)", tags: "db" do

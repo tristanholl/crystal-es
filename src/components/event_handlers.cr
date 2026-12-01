@@ -15,6 +15,11 @@ module ES
       @event_handles.has_key?(handle)
     end
 
+    # Returns every registered handle that maps to `event_class`
+    def handles_for(event_class : ES::Event.class) : Array(String)
+      @event_handles.compact_map { |handle, klass| handle if klass == event_class }
+    end
+
     # Return the class for a given event handle
     def event_class(handle : String) : ES::Event.class
       raise ES::Exception::NotFound.new("handle '#{handle}' not registered") unless @event_handles.has_key?(handle)

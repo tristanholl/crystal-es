@@ -255,8 +255,39 @@ module ES
     #
     # An event whose encryption key was destroyed comes back header only,
     # flagged `body_erased?`, like in `read`.
+    #
+    # `upto`, when given, caps the read at a position previously returned by
+    # `log_head` instead of calling `log_head` again. Never pass a position
+    # that did not come from `log_head`: an open transaction before it could
+    # still commit and be skipped.
     def read_log(after : LogPosition, limit : Int32 = 1000, handles : Array(String)? = nil, partition : {Int32, Int32}? = nil) : LogPage
       raise ES::Exception::NotImplemented.new("#{self.class.name} does not support reading the store as a log")
+    end
+
+    # :ditto:
+    #
+    # Kept as a separate overload so custom adapters overriding the 4-argument
+    # `read_log` keep compiling and working without changes.
+    def read_log(after : LogPosition, limit : Int32 = 1000, handles : Array(String)? = nil, partition : {Int32, Int32}? = nil, *, upto : LogPosition?) : LogPage
+      return read_log(after, limit, handles, partition) if upto.nil?
+      raise ES::Exception::NotImplemented.new("#{self.class.name} does not support reading the log up to a given position")
+    end
+
+    # Returns the distinct event handles appended after `after` and at or before
+    # `upto`, or `nil` when more than `max_scan` events lie in that range.
+    #
+    # Used by `ES::Subscriptions` to wake only subscriptions interested in the
+    # appended types, falling back to waking every owned subscription when the
+    # gap exceeds `max_scan`.
+    #
+    # ```
+    # handles = event_store.handles_between(previous_head, latest_head)
+    # ```
+    #
+    # Not abstract, so event store adapters written before targeted wake-ups
+    # existed still compile; they raise when asked.
+    def handles_between(after : LogPosition, upto : LogPosition, max_scan : Int32 = 10_000) : Set(String)?
+      raise ES::Exception::NotImplemented.new("#{self.class.name} does not support reading event handles between positions")
     end
 
     # Runs the block in one transaction and yields an event store bound to it:
@@ -292,6 +323,10 @@ module ES
         raise ES::Exception::InvalidState.new("partition count must be at least 1, got #{count}") if count < 1
         raise ES::Exception::InvalidState.new("partition index must be in 0...#{count}, got #{index}") unless 0 <= index < count
       end
+    end
+
+    protected def validate_max_scan(max_scan : Int32) : Nil
+      raise ES::Exception::InvalidState.new("max_scan must be at least 1, got #{max_scan}") if max_scan < 1
     end
 
     @encryption : ES::EncryptionKeyManager? = nil

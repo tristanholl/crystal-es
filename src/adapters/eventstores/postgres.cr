@@ -545,18 +545,53 @@ module ES
         row ? LogPosition.new(row[0], row[1]) : LogPosition::ZERO
       end
 
-      # Reads the events after `after` up to the head, in (transaction, id) order.
-      # The bound is taken first: everything at or before it is final, so the
-      # page never changes under a reader, whatever commits meanwhile.
-      def read_log(after : LogPosition, limit : Int32 = 1000, handles : Array(String)? = nil, partition : {Int32, Int32}? = nil) : LogPage
+      # Reads the events after `after` up to the head (or `upto`), in
+      # (transaction, id) order. The bound is taken first: everything at or
+      # before it is final, so the page never changes under a reader, whatever
+      # commits meanwhile. When `upto` is given, it is checked against
+      # `pg_snapshot_xmin` in the same query so a caller cannot accidentally
+      # skip an open transaction.
+      def read_log(after : LogPosition, limit : Int32 = 1000, handles : Array(String)? = nil, partition : {Int32, Int32}? = nil, upto : LogPosition? = nil) : LogPage
         validate_log_options(limit, partition)
-        head = log_head
+        head = upto ? (require_log!; upto) : log_head
         return LogPage.new([] of ES::EventStore::Event, after) if head <= after
 
+        if handles.try(&.empty?)
+          validate_upto!(head) if upto
+          return LogPage.new([] of ES::EventStore::Event, head)
+        end
+
         args = [after.transaction_id.to_s, after.id, head.transaction_id.to_s, head.id] of DB::Any | Array(String)
-        sql = %(SELECT #{LOG_TRANSACTION}::text::bigint, id::BIGINT, header, body FROM "eventstore"."events" WHERE (#{LOG_TRANSACTION}, id) > ($1::xid8, $2) AND (#{LOG_TRANSACTION}, id) <= ($3::xid8, $4))
+        inner_sql = build_log_select(handles, partition, limit, args, guarded: !upto.nil?)
+        events = fetch_log_events(inner_sql, args, head, guarded: !upto.nil?)
+
+        last = events.size == limit ? events.last.log_position : head
+        LogPage.new(events, last || head)
+      end
+
+      private def fetch_log_events(inner_sql : String, args : Array(DB::Any | Array(String)), head : LogPosition, guarded : Bool) : Array(ES::EventStore::Event)
+        if guarded
+          rows = queryable.query_all(
+            %(SELECT g.ahead, e.tx_id, e.id, e.header, e.body FROM (SELECT $3::xid8 >= pg_snapshot_xmin(pg_current_snapshot()) AS ahead) AS g LEFT JOIN LATERAL (#{inner_sql}) AS e ON TRUE),
+            args: args,
+            as: {Bool, Int64?, Int64?, JSON::Any?, JSON::Any?}
+          )
+          raise ES::Exception::InvalidState.new("upto (#{head}) is ahead of log_head; pass a position returned by log_head") if rows.first?.try(&.[0])
+
+          rows.compact_map do |_, transaction_id, id, header, body|
+            next if transaction_id.nil? || id.nil? || header.nil? || body.nil?
+            decode_or_erase(header, body, id, LogPosition.new(transaction_id, id))
+          end
+        else
+          queryable.query_all(inner_sql, args: args, as: {Int64, Int64, JSON::Any, JSON::Any}).map do |transaction_id, id, header, body|
+            decode_or_erase(header, body, id, LogPosition.new(transaction_id, id))
+          end
+        end
+      end
+
+      private def build_log_select(handles : Array(String)?, partition : {Int32, Int32}?, limit : Int32, args : Array(DB::Any | Array(String)), guarded : Bool) : String
+        sql = %(SELECT #{LOG_TRANSACTION}::text::bigint AS tx_id, id::BIGINT, header, body FROM "eventstore"."events" WHERE #{guarded ? "NOT g.ahead AND " : ""}(#{LOG_TRANSACTION}, id) > ($1::xid8, $2) AND (#{LOG_TRANSACTION}, id) <= ($3::xid8, $4))
         if types = handles
-          return LogPage.new([] of ES::EventStore::Event, head) if types.empty?
           args << types
           sql += %( AND header->>'event_handle' = ANY($#{args.size}::text[]))
         end
@@ -566,14 +601,34 @@ module ES
           sql += %( AND (hashtext(header->>'aggregate_id') & 2147483647) % $#{args.size - 1} = $#{args.size})
         end
         args << limit
-        sql += %( ORDER BY #{LOG_TRANSACTION}, id LIMIT $#{args.size})
+        sql + %( ORDER BY #{LOG_TRANSACTION}, id LIMIT $#{args.size})
+      end
 
-        events = queryable.query_all(sql, args: args, as: {Int64, Int64, JSON::Any, JSON::Any}).map do |transaction_id, id, header, body|
-          decode_or_erase(header, body, id, LogPosition.new(transaction_id, id))
-        end
+      private def validate_upto!(upto : LogPosition) : Nil
+        ahead = queryable.query_one(
+          %(SELECT $1::xid8 >= pg_snapshot_xmin(pg_current_snapshot())),
+          upto.transaction_id.to_s, as: Bool
+        )
+        raise ES::Exception::InvalidState.new("upto (#{upto}) is ahead of log_head; pass a position returned by log_head") if ahead
+      end
 
-        last = events.size == limit ? events.last.log_position : head
-        LogPage.new(events, last || head)
+      # Returns the distinct event handles appended in (after, upto], or nil
+      # when more than `max_scan` events lie in that range. Uses the log
+      # position index and bounds the scan with LIMIT `max_scan + 1`.
+      def handles_between(after : LogPosition, upto : LogPosition, max_scan : Int32 = 10_000) : Set(String)?
+        validate_max_scan(max_scan)
+        require_log!
+        return Set(String).new if upto <= after
+
+        count, handles_json, ahead = queryable.query_one(
+          %(WITH slice AS (SELECT header->>'event_handle' AS handle FROM "eventstore"."events" WHERE (#{LOG_TRANSACTION}, id) > ($1::xid8, $2) AND (#{LOG_TRANSACTION}, id) <= ($3::xid8, $4) ORDER BY #{LOG_TRANSACTION}, id LIMIT $5) SELECT count(*)::bigint, COALESCE(json_agg(DISTINCT handle) FILTER (WHERE handle IS NOT NULL), '[]'::json)::text, $3::xid8 >= pg_snapshot_xmin(pg_current_snapshot()) FROM slice),
+          after.transaction_id.to_s, after.id, upto.transaction_id.to_s, upto.id, max_scan.to_i64 + 1,
+          as: {Int64, String, Bool}
+        )
+        raise ES::Exception::InvalidState.new("upto (#{upto}) is ahead of log_head; pass a position returned by log_head") if ahead
+        return if count > max_scan
+
+        Set(String).new(Array(String).from_json(handles_json))
       end
 
       # Runs the block in one READ COMMITTED transaction with a store bound to

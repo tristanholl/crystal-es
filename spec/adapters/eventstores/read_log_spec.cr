@@ -191,6 +191,106 @@ private def log_scenarios(&build : -> ES::EventStore)
 
     skus(store.read_log(ES::EventStore::LogPosition::ZERO, handles: [LogItemAdded.handle]).events).should eq(["after the conflict"])
   end
+
+  it "reads up to a given log position without reading newer events" do
+    store = build.call
+    store.append(added("a"))
+    store.append(added("b"))
+    mid = store.log_head
+    store.append(added("c"))
+
+    page = store.read_log(ES::EventStore::LogPosition::ZERO, upto: mid)
+    skus(page.events).should eq(%w[a b])
+    page.last_position.should eq(mid)
+
+    # Reading with upto <= after returns empty and keeps after
+    unchanged = store.read_log(mid, upto: mid)
+    unchanged.events.should be_empty
+    unchanged.last_position.should eq(mid)
+
+    earlier = store.read_log(mid, upto: ES::EventStore::LogPosition::ZERO)
+    earlier.events.should be_empty
+    earlier.last_position.should eq(mid)
+  end
+
+  it "returns distinct event handles between two positions, or nil when exceeding max_scan" do
+    store = build.call
+    store.handles_between(ES::EventStore::LogPosition::ZERO, ES::EventStore::LogPosition::ZERO).should eq(Set(String).new)
+
+    store.append(added("a"))
+    first_head = store.log_head
+    store.append(removed("b"))
+    store.append(added("c"))
+    second_head = store.log_head
+    store.append(removed("d"))
+
+    # Empty when upto <= after
+    store.handles_between(second_head, second_head).should eq(Set(String).new)
+    store.handles_between(second_head, first_head).should eq(Set(String).new)
+
+    # Strictly after `after` and at or before `upto`
+    store.handles_between(ES::EventStore::LogPosition::ZERO, first_head).should eq(Set{LogItemAdded.handle})
+    store.handles_between(first_head, second_head).should eq(Set{LogItemRemoved.handle, LogItemAdded.handle})
+
+    # Exact max_scan succeeds; exceeding max_scan returns nil even when all rows share one handle
+    store.handles_between(first_head, second_head, max_scan: 2).should eq(Set{LogItemRemoved.handle, LogItemAdded.handle})
+    store.handles_between(first_head, second_head, max_scan: 1).should be_nil
+
+    # Same handle repeated > max_scan times still triggers truncation fallback
+    before_repeats = store.log_head
+    4.times { |index| store.append(added("r#{index}")) }
+    after_repeats = store.log_head
+    store.handles_between(before_repeats, after_repeats, max_scan: 4).should eq(Set{LogItemAdded.handle})
+    store.handles_between(before_repeats, after_repeats, max_scan: 3).should be_nil
+
+    expect_raises(ES::Exception::InvalidState, /max_scan/) do
+      store.handles_between(ES::EventStore::LogPosition::ZERO, second_head, max_scan: 0)
+    end
+  end
+end
+
+# A custom event store written against the 0.12.4 4-argument read_log API
+class LegacyCustomLogStore < ES::EventStore
+  def append(event : ES::Event)
+  end
+
+  def fetch_events(aggregate_id : UUID) : Array(ES::EventStore::Event)
+    [] of ES::EventStore::Event
+  end
+
+  def fetch_event(event_id : UUID) : ES::EventStore::Event
+    raise ES::Exception::NotFound.new("not found")
+  end
+
+  def setup
+  end
+
+  def each_event(until_event_id : UUID? = nil, batch_size : Int64 = 1000, &_block : ES::EventStore::Event ->)
+  end
+
+  def last_event_id : UUID?
+    nil
+  end
+
+  def encryption_key_ids(aggregate_id : UUID) : Array(UUID)
+    [] of UUID
+  end
+
+  def read_log(after : LogPosition, limit : Int32 = 1000, handles : Array(String)? = nil, partition : {Int32, Int32}? = nil) : LogPage
+    LogPage.new([] of ES::EventStore::Event, after)
+  end
+end
+
+describe ES::EventStore do
+  it "keeps 4-argument read_log subclasses compatible and raises NotImplemented for handles_between and upto" do
+    store : ES::EventStore = LegacyCustomLogStore.new
+    pos = ES::EventStore::LogPosition.new(0_i64, 5_i64)
+
+    store.read_log(pos).last_position.should eq(pos)
+    store.read_log(pos, upto: nil).last_position.should eq(pos)
+    expect_raises(ES::Exception::NotImplemented) { store.read_log(pos, upto: pos) }
+    expect_raises(ES::Exception::NotImplemented) { store.handles_between(ES::EventStore::LogPosition::ZERO, pos) }
+  end
 end
 
 describe ES::EventStoreAdapters::InMemory do
@@ -206,9 +306,13 @@ describe ES::EventStoreAdapters::InMemory do
         bound.append(added("open"))
         store.log_head.should eq(head)
         skus(store.read_log(ES::EventStore::LogPosition::ZERO).events).should eq(%w[committed])
+        ahead = ES::EventStore::LogPosition.new(0_i64, head.id + 1)
+        expect_raises(ES::Exception::InvalidState, /ahead of log_head/) { store.read_log(head, upto: ahead) }
+        expect_raises(ES::Exception::InvalidState, /ahead of log_head/) { store.handles_between(head, ahead) }
       end
 
       skus(store.read_log(ES::EventStore::LogPosition::ZERO).events).should eq(%w[committed open])
+      store.handles_between(head, store.log_head).should eq(Set{LogItemAdded.handle})
     end
 
     it "refuses an append that bypasses the transaction's store instead of waiting on itself" do
@@ -311,6 +415,51 @@ describe ES::EventStoreAdapters::Postgres do
         plan = PostgresReadLogSpec.db.using_connection do |connection|
           connection.exec "SET enable_seqscan = off"
           rows = connection.query_all(%(EXPLAIN SELECT id FROM "eventstore"."events" WHERE (COALESCE(transaction_id, '0'::xid8), id) > ('0'::xid8, 0) ORDER BY COALESCE(transaction_id, '0'::xid8), id LIMIT 10), as: String)
+          connection.exec "RESET enable_seqscan"
+          rows.join("\n")
+        end
+        plan.should contain("events_log_position_idx")
+      end
+
+      it "uses the log position index for handles_between" do
+        store = PostgresReadLogSpec.fresh_store
+        store.append(added("a"))
+        head = store.log_head
+        plan = PostgresReadLogSpec.db.using_connection do |connection|
+          connection.exec "SET enable_seqscan = off"
+          rows = connection.query_all(
+            %(EXPLAIN WITH slice AS (SELECT header->>'event_handle' AS handle FROM "eventstore"."events" WHERE (COALESCE(transaction_id, '0'::xid8), id) > ($1::xid8, $2) AND (COALESCE(transaction_id, '0'::xid8), id) <= ($3::xid8, $4) ORDER BY COALESCE(transaction_id, '0'::xid8), id LIMIT $5) SELECT count(*)::bigint, COALESCE(json_agg(DISTINCT handle) FILTER (WHERE handle IS NOT NULL), '[]'::json)::text, $3::xid8 >= pg_snapshot_xmin(pg_current_snapshot()) FROM slice),
+            "0", 0_i64, head.transaction_id.to_s, head.id, 10_001_i64,
+            as: String
+          )
+          connection.exec "RESET enable_seqscan"
+          rows.join("\n")
+        end
+        plan.should contain("events_log_position_idx")
+      end
+
+      it "refuses an upto position from an open or future transaction" do
+        store = PostgresReadLogSpec.fresh_store
+        store.append(added("a"))
+        head = store.log_head
+        future = ES::EventStore::LogPosition.new(head.transaction_id + 10_000, head.id + 1)
+
+        expect_raises(ES::Exception::InvalidState, /ahead of log_head/) { store.read_log(head, upto: future) }
+        expect_raises(ES::Exception::InvalidState, /ahead of log_head/) { store.read_log(head, handles: [] of String, upto: future) }
+        expect_raises(ES::Exception::InvalidState, /ahead of log_head/) { store.handles_between(head, future) }
+      end
+
+      it "uses the log position index for guarded read_log with upto" do
+        store = PostgresReadLogSpec.fresh_store
+        store.append(added("a"))
+        head = store.log_head
+        plan = PostgresReadLogSpec.db.using_connection do |connection|
+          connection.exec "SET enable_seqscan = off"
+          rows = connection.query_all(
+            %(EXPLAIN SELECT g.ahead, e.tx_id, e.id, e.header, e.body FROM (SELECT $3::xid8 >= pg_snapshot_xmin(pg_current_snapshot()) AS ahead) AS g LEFT JOIN LATERAL (SELECT COALESCE(transaction_id, '0'::xid8)::text::bigint AS tx_id, id::BIGINT, header, body FROM "eventstore"."events" WHERE NOT g.ahead AND (COALESCE(transaction_id, '0'::xid8), id) > ($1::xid8, $2) AND (COALESCE(transaction_id, '0'::xid8), id) <= ($3::xid8, $4) ORDER BY COALESCE(transaction_id, '0'::xid8), id LIMIT $5) AS e ON TRUE),
+            "0", 0_i64, head.transaction_id.to_s, head.id, 100,
+            as: String
+          )
           connection.exec "RESET enable_seqscan"
           rows.join("\n")
         end

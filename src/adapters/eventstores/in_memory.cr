@@ -166,15 +166,18 @@ module ES
         LogPosition.new(0_i64, open ? open.start_position : @position)
       end
 
-      # Reads the events after `after` up to the head, in append order
-      def read_log(after : LogPosition, limit : Int32 = 1000, handles : Array(String)? = nil, partition : {Int32, Int32}? = nil) : LogPage
+      # Reads the events after `after` up to the head (or `upto`), in append order
+      def read_log(after : LogPosition, limit : Int32 = 1000, handles : Array(String)? = nil, partition : {Int32, Int32}? = nil, upto : LogPosition? = nil) : LogPage
         validate_log_options(limit, partition)
 
         head, rows = @mutex.synchronize do
-          bound = log_head_unlocked
+          bound = resolve_log_bound_unlocked(upto)
+          return LogPage.new([] of ES::EventStore::Event, after) if bound <= after
+
           {bound, @events.compact_map do |event_id, event|
             position = @positions[event_id]
-            {event, position} if position > after.id && position <= bound.id
+            log_pos = LogPosition.new(0_i64, position)
+            {event, position} if log_pos > after && log_pos <= bound
           end}
         end
 
@@ -189,6 +192,39 @@ module ES
 
         last = events.size == limit ? events.last.log_position : head
         LogPage.new(events, last || head)
+      end
+
+      private def resolve_log_bound_unlocked(upto : LogPosition?) : LogPosition
+        current_head = log_head_unlocked
+        return current_head unless upto
+
+        raise ES::Exception::InvalidState.new("upto (#{upto}) is ahead of log_head; pass a position returned by log_head") if upto > current_head
+        upto
+      end
+
+      # Returns the distinct event handles in (after, upto], or nil when more
+      # than `max_scan` events lie in that range
+      def handles_between(after : LogPosition, upto : LogPosition, max_scan : Int32 = 10_000) : Set(String)?
+        validate_max_scan(max_scan)
+        return Set(String).new if upto <= after
+
+        @mutex.synchronize do
+          current_head = log_head_unlocked
+          raise ES::Exception::InvalidState.new("upto (#{upto}) is ahead of log_head; pass a position returned by log_head") if upto > current_head
+
+          handles = Set(String).new
+          count = 0_i64
+          @events.each do |event_id, event|
+            position = @positions[event_id]
+            log_pos = LogPosition.new(0_i64, position)
+            next unless log_pos > after && log_pos <= upto
+
+            count += 1
+            return if count > max_scan
+            handles << event.header["event_handle"].as_s
+          end
+          handles
+        end
       end
 
       # The partition of an event's aggregate. Stable within one process, which
@@ -360,8 +396,12 @@ module ES
           @store.log_head
         end
 
-        def read_log(after : LogPosition, limit : Int32 = 1000, handles : Array(String)? = nil, partition : {Int32, Int32}? = nil) : LogPage
-          @store.read_log(after, limit, handles, partition)
+        def read_log(after : LogPosition, limit : Int32 = 1000, handles : Array(String)? = nil, partition : {Int32, Int32}? = nil, upto : LogPosition? = nil) : LogPage
+          @store.read_log(after, limit, handles, partition, upto)
+        end
+
+        def handles_between(after : LogPosition, upto : LogPosition, max_scan : Int32 = 10_000) : Set(String)?
+          @store.handles_between(after, upto, max_scan)
         end
 
         def subscription_store(listen_url : String? = nil) : ES::SubscriptionStore

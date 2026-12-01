@@ -99,7 +99,10 @@ module ES
       property? stopping : Bool = false
       property? refresh : Bool = false
       property done : Channel(Nil) = Channel(Nil).new
+      property stop_channel : Channel(Nil) = Channel(Nil).new
       getter wake = Channel(Nil).new(1)
+      @head_mutex = Mutex.new
+      @signalled_head : LogPosition? = nil
 
       def initialize(@name, @handler, @handles, @partition, @partitions, @batch_size, @database, @checkpoints)
       end
@@ -117,12 +120,30 @@ module ES
         @partitions > 1 ? {@partition, @partitions} : nil
       end
 
-      def signal : Nil
+      def signal(head : LogPosition? = nil) : Nil
+        if head
+          @head_mutex.synchronize do
+            current = @signalled_head
+            @signalled_head = head if current.nil? || head > current
+          end
+        end
         select
         when @wake.send(nil)
         else
           # Already signalled
         end
+      end
+
+      def take_signalled_head : LogPosition?
+        @head_mutex.synchronize do
+          head = @signalled_head
+          @signalled_head = nil
+          head
+        end
+      end
+
+      def clear_signalled_head : Nil
+        @head_mutex.synchronize { @signalled_head = nil }
       end
     end
 
@@ -143,6 +164,7 @@ module ES
     @caught_up = false
     @stopping = false
     @mutex = Mutex.new
+    @concurrency_slots : Channel(Nil)? = nil
     @store : ES::SubscriptionStore
 
     # All arguments are optional: the bus, event store, event handlers and
@@ -161,10 +183,16 @@ module ES
     #   among those that process it. Every handler in the bus stays known, so
     #   `await`, `status` and the operations work for all of them; the bus
     #   should be the same in every instance.
+    # - `max_concurrency`: maximum number of subscriptions processing a page at
+    #   once in this instance (unbounded when nil). Bounds database pool usage
+    #   during rebuilds, startups and high fan-out bursts. A reactor calling
+    #   `await` holds its slot while waiting, so size `max_concurrency` above
+    #   concurrent in-instance `await` callers or separate reactors and
+    #   projections with `kinds:`.
     #
     # ```
     # # An instance that only runs reactors, next to others that run projections
-    # subscriptions = ES::Subscriptions.new(kinds: :reactors)
+    # subscriptions = ES::Subscriptions.new(kinds: :reactors, max_concurrency: 4)
     # ```
     def initialize(
       @bus : ES::EventBus(Handler) = ES::Config.event_bus,
@@ -180,9 +208,16 @@ module ES
       @retry_max_delay : Time::Span = 5.minutes,
       @instance_id : String = UUID.v7.to_s,
       @kinds : Kinds = Kinds::All,
+      max_concurrency : Int32? = nil,
     )
       raise ES::Exception::InvalidState.new("max_attempts must be at least 1, got #{@max_attempts}") if @max_attempts < 1
       raise ES::Exception::InvalidState.new("kinds must name reactors, projections or both") if @kinds == Kinds::None
+      if limit = max_concurrency
+        raise ES::Exception::InvalidState.new("max_concurrency must be at least 1, got #{limit}") if limit < 1
+        slots = Channel(Nil).new(limit)
+        limit.times { slots.send(nil) }
+        @concurrency_slots = slots
+      end
       @store = store || @event_store.subscription_store(listen_url)
     end
 
@@ -228,6 +263,7 @@ module ES
     # this instance's share of them and starts processing in the background.
     # Projection tables must exist, so set the projections up first.
     def start : Nil
+      initial_head : LogPosition? = nil
       @mutex.synchronize do
         raise ES::Exception::InvalidState.new("Subscriptions were started already") if @started
         raise ES::Exception::InvalidState.new("Subscriptions were stopped") if @stopping
@@ -236,12 +272,13 @@ module ES
         # Raises at once if the store can't tell the kinds apart, instead of
         # in every rebalance
         live_instances unless @kinds == Kinds::All
+        initial_head = initial_wake_head
         @started = true
       end
 
       rebalance
       spawn(name: "es.subscriptions.rebalance") { rebalance_loop }
-      spawn(name: "es.subscriptions.wake") { wake_loop }
+      spawn(name: "es.subscriptions.wake") { wake_loop(initial_head) }
     end
 
     # Stops processing: every subscription finishes the event or batch at
@@ -254,7 +291,7 @@ module ES
       @mutex.synchronize do
         return if @stopping || !(@started || @caught_up)
         @stopping = true
-        @units.try(&.select(&.owned?).each { |unit| release(unit) })
+        @units.try { |all| release_all(all.select(&.owned?)) }
       end
 
       if @started
@@ -520,7 +557,8 @@ module ES
     private def build_units : Array(Unit)
       handles = {} of Handler => Array(String)
       @bus.routes.each do |event_class, subscribers|
-        subscribers.each { |handler| (handles[handler] ||= [] of String) << event_class.handle }
+        event_handles = handles_for(event_class)
+        subscribers.each { |handler| (handles[handler] ||= [] of String).concat(event_handles) }
       end
 
       handles.flat_map do |handler, handled|
@@ -546,6 +584,12 @@ module ES
           Unit.new(name, handler, handled.uniq, index, settings.partitions, batch_size, database, checkpoints)
         end
       end
+    end
+
+    private def handles_for(event_class : ES::Event.class) : Array(String)
+      event_handles = @event_handlers.handles_for(event_class)
+      event_handles << event_class.handle unless event_handles.includes?(event_class.handle)
+      event_handles
     end
 
     # Table names end up in SQL, so they must be plain identifiers, and never
@@ -661,7 +705,7 @@ module ES
 
         unless @store.locks_held?
           # The locks went with their session: another instance may hold them
-          units.select(&.owned?).each { |unit| release(unit, unlock: false) }
+          release_all(units.select(&.owned?), unlock: false)
         end
 
         live = live_instances
@@ -695,7 +739,7 @@ module ES
       owned = pool.select(&.owned?)
 
       if owned.size > share
-        owned.last(owned.size - share).each { |unit| release(unit) }
+        release_all(owned.last(owned.size - share))
       else
         pool.reject(&.owned?).shuffle!.each do |unit|
           break if pool.count(&.owned?) >= share
@@ -726,35 +770,102 @@ module ES
       unit.owned = true
       unit.stopping = false
       unit.refresh = true
+      unit.clear_signalled_head
+      unit.stop_channel = Channel(Nil).new
       unit.done = Channel(Nil).new(1)
       spawn(name: "es.subscription #{unit.name}") { run(unit) }
     end
 
-    # Lets the subscription finish the event or batch at hand, then gives up
-    # its lock
-    private def release(unit : Unit, unlock : Bool = true) : Nil
-      unit.stopping = true
-      unit.signal
-      unit.done.receive
-      unit.owned = false
-      @store.unlock(unit.name) if unlock
+    # Lets each subscription finish the event or batch at hand, then gives up
+    # its lock. Signals every unit first so none queued on a concurrency slot
+    # can start new work while waiting for an active unit to finish.
+    private def release_all(released : Array(Unit), unlock : Bool = true) : Nil
+      released.each do |unit|
+        unit.stopping = true
+        unit.stop_channel.close
+        unit.signal
+      end
+      released.each do |unit|
+        unit.done.receive
+        unit.owned = false
+        @store.unlock(unit.name) if unlock
+      end
     end
 
-    # Wakes the subscriptions this instance holds when the head moved
-    private def wake_loop : Nil
-      head = LogPosition::ZERO
+    # Captures the current head during `start` so `wake_loop` sees appends that
+    # arrive while units are starting, without failing boot if the event store
+    # is transiently unreachable (falling back to broadcast on the first wake).
+    private def initial_wake_head : LogPosition?
+      @event_store.log_head
+    rescue ex
+      Log.warn { "Could not read initial log head for wake-ups: #{ex.message}" }
+      nil
+    end
+
+    # Wakes the subscriptions this instance holds when an event they handle was
+    # appended. Falls back to waking every owned subscription when the gap
+    # exceeds `handles_between`'s scan limit or the store does not support it.
+    private def wake_loop(initial_head : LogPosition?) : Nil
+      head = initial_head
       until @stopping
         begin
           @store.wait_for_appends(@poll_interval)
+          break if @stopping
+
           latest = @event_store.log_head
-          if latest != head
-            head = latest
-            units.each { |unit| unit.signal if unit.owned? }
+          next if latest == head
+
+          previous = head
+          handles = if previous.nil? || latest < previous
+                      nil
+                    else
+                      handles_between(previous, latest)
+                    end
+          head = latest
+
+          units.each do |unit|
+            next unless unit.owned?
+            if handles.nil? || unit.handles.any? { |handle| handles.includes?(handle) }
+              unit.signal(latest)
+            end
           end
         rescue ex
           Log.error(exception: ex) { "Waiting for appends failed" }
           sleep @poll_interval
         end
+      end
+    end
+
+    private def handles_between(after : LogPosition, upto : LogPosition) : Set(String)?
+      @event_store.handles_between(after, upto)
+    rescue ES::Exception::NotImplemented
+      nil
+    end
+
+    # Bounds how many subscriptions hit the databases at once. Exits promptly
+    # when `release(unit)` closes `unit.stop_channel`, so shutdown never hangs
+    # waiting for a slot.
+    private def with_concurrency_slot(unit : Unit, &) : Bool
+      slots = @concurrency_slots
+      unless slots
+        yield
+        return true
+      end
+
+      acquired = false
+      select
+      when slots.receive
+        acquired = true
+      when unit.stop_channel.receive?
+        return false
+      end
+
+      begin
+        return false if unit.stopping?
+        yield
+        true
+      ensure
+        slots.send(nil) if acquired
       end
     end
 
@@ -765,48 +876,15 @@ module ES
 
       until unit.stopping?
         begin
-          if unit.refresh?
-            unit.refresh = false
-            state = load(unit)
-            paused = state.paused?
-            attempts = state.attempts
-          end
-
-          if paused
-            wait(unit, @rebalance_interval)
-            next
-          end
-
-          more = process_page(unit)
-          if attempts > 0
-            @store.update_status(unit.name, ES::SubscriptionStore::RUNNING)
-            attempts = 0
-          end
+          ran, paused, attempts, more = step(unit, paused, attempts)
+          break unless ran
           wait(unit, @rebalance_interval) unless more
         rescue ES::Exception::StaleCheckpoint
           # Reset, rebuilt or taken over meanwhile: read the state again
           unit.refresh = true
         rescue ex : HandlerFailure
           attempts += 1
-          status = attempts >= @max_attempts ? ES::SubscriptionStore::PAUSED : ES::SubscriptionStore::FAILING
-          # Only the shortened message at error level: database errors carry row
-          # values, which may be decrypted body data, in their later lines
-          Log.error { "'#{unit.name}' failed at #{ex.position} (attempt #{attempts} of #{@max_attempts}): #{failure_message(ex)}" }
-          Log.debug(exception: ex.error) { "'#{unit.name}' failed at #{ex.position}" }
-          # Work before the failure committed, the failed event or batch did not
-          unit.refresh = true
-
-          begin
-            @store.record_failure(unit.name, attempts, failure_message(ex), ex.position, status)
-          rescue error
-            Log.error(exception: error) { "Could not record the failure of '#{unit.name}'" }
-          end
-
-          if status == ES::SubscriptionStore::PAUSED
-            Log.error { "'#{unit.name}' is paused after #{attempts} failed attempts; resume it or skip the event once fixed" }
-          else
-            wait(unit, backoff(attempts))
-          end
+          handle_failure(unit, ex, attempts)
         rescue ex
           Log.error(exception: ex) { "'#{unit.name}' could not read or save its position" }
           unit.refresh = true
@@ -815,6 +893,51 @@ module ES
       end
     ensure
       unit.done.send(nil)
+    end
+
+    # Runs one refresh + page under the concurrency limit
+    private def step(unit : Unit, paused : Bool, attempts : Int32) : {Bool, Bool, Int32, Bool}
+      more = false
+      ran = with_concurrency_slot(unit) do
+        if unit.refresh?
+          unit.refresh = false
+          unit.clear_signalled_head
+          state = load(unit)
+          paused = state.paused?
+          attempts = state.attempts
+        end
+
+        unless paused
+          more = process_page(unit, upto: unit.take_signalled_head)
+          if attempts > 0
+            @store.update_status(unit.name, ES::SubscriptionStore::RUNNING)
+            attempts = 0
+          end
+        end
+      end
+      {ran, paused, attempts, more}
+    end
+
+    private def handle_failure(unit : Unit, ex : HandlerFailure, attempts : Int32) : Nil
+      status = attempts >= @max_attempts ? ES::SubscriptionStore::PAUSED : ES::SubscriptionStore::FAILING
+      # Only the shortened message at error level: database errors carry row
+      # values, which may be decrypted body data, in their later lines
+      Log.error { "'#{unit.name}' failed at #{ex.position} (attempt #{attempts} of #{@max_attempts}): #{failure_message(ex)}" }
+      Log.debug(exception: ex.error) { "'#{unit.name}' failed at #{ex.position}" }
+      # Work before the failure committed, the failed event or batch did not
+      unit.refresh = true
+
+      begin
+        @store.record_failure(unit.name, attempts, failure_message(ex), ex.position, status)
+      rescue error
+        Log.error(exception: error) { "Could not record the failure of '#{unit.name}'" }
+      end
+
+      if status == ES::SubscriptionStore::PAUSED
+        Log.error { "'#{unit.name}' is paused after #{attempts} failed attempts; resume it or skip the event once fixed" }
+      else
+        wait(unit, backoff(attempts))
+      end
     end
 
     # Reads the saved state, for a projection with the position kept next to
@@ -838,6 +961,7 @@ module ES
     private def wait(unit : Unit, timeout : Time::Span) : Nil
       select
       when unit.wake.receive
+      when unit.stop_channel.receive?
       when timeout(timeout)
       end
     end
@@ -856,8 +980,8 @@ module ES
     end
 
     # Processes one page; true if more may follow at once
-    private def process_page(unit : Unit) : Bool
-      page = @event_store.read_log(unit.position, unit.batch_size, unit.handles, unit.partition_filter)
+    private def process_page(unit : Unit, upto : LogPosition? = nil) : Bool
+      page = read_page(unit, upto)
 
       completed = if unit.reactor?
                     react(unit, page)
@@ -869,6 +993,14 @@ module ES
 
       skip_to(unit, page.last_position) if completed
       page.events.size == unit.batch_size
+    end
+
+    private def read_page(unit : Unit, upto : LogPosition?) : ES::EventStore::LogPage
+      return @event_store.read_log(unit.position, unit.batch_size, unit.handles, unit.partition_filter) if upto.nil?
+
+      @event_store.read_log(unit.position, unit.batch_size, unit.handles, unit.partition_filter, upto: upto)
+    rescue ES::Exception::NotImplemented
+      @event_store.read_log(unit.position, unit.batch_size, unit.handles, unit.partition_filter)
     end
 
     # Runs the reactor on each event, each in its own transaction with the move

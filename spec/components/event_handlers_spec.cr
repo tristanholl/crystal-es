@@ -36,4 +36,17 @@ describe ES::EventHandlers do
       ES::EventHandlers.new.registered?("unknown").should be_false
     end
   end
+
+  describe "#handles_for" do
+    it "returns the registered handle for an event class" do
+      eh = ES::EventHandlers.new
+      eh.register(DummyEvent)
+
+      eh.handles_for(DummyEvent).should eq(["dummy"])
+    end
+
+    it "returns an empty array when the event class is not registered" do
+      ES::EventHandlers.new.handles_for(DummyEvent).should be_empty
+    end
+  end
 end

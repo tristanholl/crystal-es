@@ -20,7 +20,9 @@ On Postgres, each append runs in a savepoint, so a `Conflict` can be rescued ins
 
 ## Reading the store as a log
 
-`read_log(after, limit, handles: nil, partition: nil)` reads events in the order of the transactions that appended them, up to `log_head`, and is the one read that is safe to resume from a saved position (see [How it works](subscriptions.md#how-it-works)). Each event carries its `log_position`, and the page's `last_position` is how far the read got, past events the filters left out:
+`read_log(after, limit, handles: nil, partition: nil, upto: nil)` reads events in the order of the transactions that appended them, up to `log_head` (or `upto`, when given a position previously returned by `log_head`), and is the one read that is safe to resume from a saved position (see [How it works](subscriptions.md#how-it-works)). Each event carries its `log_position`, and the page's `last_position` is how far the read got, past events the filters left out. Never pass a position to `upto` that did not come from `log_head`: an open transaction before it could still commit and be skipped.
+
+`handles_between(after, upto, max_scan: 10_000)` returns the distinct `event_handle` strings appended after `after` and at or before `upto`, or `nil` when more than `max_scan` events lie in that range. `ES::Subscriptions` uses it to wake only the subscriptions that handle the appended event types.
 
 ```crystal
 position = ES::EventStore::LogPosition::ZERO
